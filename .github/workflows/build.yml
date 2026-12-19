@@ -1,0 +1,101 @@
+name: Build Schedule IPA
+on: workflow_dispatch
+
+env:
+  HOMEBREW_NO_AUTO_UPDATE: 1
+  HOMEBREW_NO_INSTALL_CLEANUP: 1
+  HOMEBREW_NO_ANALYTICS: 1
+
+jobs:
+  build:
+    runs-on: macos-15-intel
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v4
+
+      # Без Homebrew: на Intel он собирает всё из исходников (19+ минут и ошибка openssl).
+      # Берём готовые бинарники — установка занимает секунды.
+      - name: Установка xcodegen и ldid (готовые бинарники)
+        run: |
+          set -e
+          BIN="$RUNNER_TEMP/tools/bin"
+          mkdir -p "$BIN" "$RUNNER_TEMP/xg"
+
+          if curl -fsSL --retry 3 -o "$RUNNER_TEMP/xcodegen.zip" \
+               "https://github.com/yonaskolb/XcodeGen/releases/latest/download/xcodegen.zip"; then
+            unzip -oq "$RUNNER_TEMP/xcodegen.zip" -d "$RUNNER_TEMP/xg"
+            XG=$(find "$RUNNER_TEMP/xg" -type f -name xcodegen | head -1)
+            chmod +x "$XG"
+            echo "$(dirname "$XG")" >> "$GITHUB_PATH"
+          else
+            echo "Не скачался готовый xcodegen — пробую brew"
+            brew install xcodegen
+          fi
+
+          ARCH=$(uname -m)
+          if curl -fsSL --retry 3 -o "$BIN/ldid" \
+               "https://github.com/ProcursusTeam/ldid/releases/latest/download/ldid_macosx_${ARCH}"; then
+            chmod +x "$BIN/ldid"
+            echo "$BIN" >> "$GITHUB_PATH"
+          else
+            echo "Не скачался готовый ldid — пробую brew"
+            brew install ldid
+          fi
+
+      - name: Проверка среды Intel / macOS 15
+        run: |
+          echo "Host architecture: $(uname -m)"
+          sw_vers
+          xcodebuild -version
+          test "$(uname -m)" = "x86_64"
+
+      - name: Генерация проекта (xcodegen)
+        run: xcodegen
+
+      - name: Сборка (без подписи)
+        run: |
+          set -o pipefail
+          xcodebuild -project SchoolPlanner.xcodeproj -scheme SchoolPlanner -configuration Release -sdk iphoneos -destination 'generic/platform=iOS' -derivedDataPath build CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY="" DEBUG_INFORMATION_FORMAT=dwarf COMPILER_INDEX_STORE_ENABLE=NO build 2>&1 | tee build.log
+
+      - name: Показать ошибки компиляции
+        if: failure()
+        run: |
+          echo "=== ошибки ==="
+          grep -E "error:|fatal|xcodebuild:" build.log | sort -u | head -60 || true
+          echo "=== конец лога ==="
+          tail -n 40 build.log || true
+
+      - name: Проверка звука заставки и вшивание entitlements
+        run: |
+          APP=build/Build/Products/Release-iphoneos/SchoolPlanner.app
+          test -f "$APP/intro.m4a" || (echo "intro.m4a не попал в приложение" && exit 1)
+          test -f "$APP/chess_ambient.m4a" || (echo "chess_ambient.m4a не попал в приложение" && exit 1)
+
+          ldid -SApp/SchoolPlanner.entitlements "$APP/SchoolPlanner"
+          for X in "$APP"/PlugIns/*.appex; do
+            N=$(basename "$X" .appex)
+            ldid -SWidget/SchoolPlannerWidget.entitlements "$X/$N"
+            echo "--- entitlements виджета ($N):"
+            ldid -e "$X/$N"
+          done
+          echo "--- entitlements приложения:"
+          ldid -e "$APP/SchoolPlanner"
+
+      - name: Упаковка в .ipa
+        run: |
+          mkdir Payload
+          cp -R build/Build/Products/Release-iphoneos/SchoolPlanner.app Payload/
+          zip -qr Schedule.ipa Payload
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Schedule-IPA
+          path: Schedule.ipa
+          compression-level: 0
+
+      - name: Лог сборки (если была ошибка)
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: build-log
+          path: build.log
